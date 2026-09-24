@@ -26,7 +26,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import path from "node:path";
 import { StringEnum, Type } from "@earendil-works/pi-ai";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 
 const INDEX_FILE = "MEMORY.md";
 
@@ -356,6 +356,12 @@ const MemoryParams = Type.Object({
 
 const text = (body: string) => ({ content: [{ type: "text" as const, text: body }], details: {} });
 
+/** `context_with_system` arrived in pi 0.87.0. */
+function supportsContextWithSystem(): boolean {
+	const [major, minor] = String(VERSION ?? "").split(".").map(Number);
+	return major > 0 || (major === 0 && minor >= 87);
+}
+
 export default function markdownMemory(pi: ExtensionAPI) {
 	let layers = layersFor(process.cwd());
 	let inRepository = false;
@@ -392,8 +398,9 @@ export default function markdownMemory(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.on("before_agent_start", async (event) => {
-		if (!memoryEnabled()) return;
+	/** The memory block for the system prompt, or undefined when there is nothing to load. */
+	const memoryPrompt = (): string | undefined => {
+		if (!memoryEnabled()) return undefined;
 		const globalIndex = capIndexForPrompt(readIndexQuietly(layers.global));
 		// The project layer gets what the global one left of the shared budget, so
 		// two indexes never cost more than one did.
@@ -404,17 +411,14 @@ export default function markdownMemory(pi: ExtensionAPI) {
 			INDEX_MAX_LINES - usedLines,
 			INDEX_MAX_BYTES - usedBytes,
 		);
-		if (!globalIndex && !projectIndex) return;
+		if (!globalIndex && !projectIndex) return undefined;
 
 		const sections = [
 			globalIndex && `### Everywhere\n\n${globalIndex}`,
 			projectIndex && `### ${layers.project.subject}\n\n${projectIndex}`,
 		].filter(Boolean);
 
-		return {
-			systemPrompt: `${event.systemPrompt}
-
-# Memory
+		return `# Memory
 
 You keep a persistent memory across sessions: one markdown file per memory, with a
 one-line index per layer. Only the index below is loaded every turn — read a memory
@@ -448,9 +452,30 @@ the subject and update that one instead of adding a near-duplicate; link related
 memories with [[name]]; delete what turns out to be wrong. Do not save what the
 repository already records — its structure, past fixes, git history, existing docs —
 or what only matters to this conversation. When the index grows unwieldy, merge
-overlapping memories rather than letting them accumulate.`,
-		};
-	});
+overlapping memories rather than letting them accumulate.`;
+	};
+
+	// Every request, not only typed turns. A `before_agent_start` override lives for
+	// one run and that hook only fires for `session.prompt()`, so a turn an extension
+	// starts (a subagent's result, an intercom message, a background job finishing)
+	// went out without the index — and paid a full cache miss both ways. pi 0.87's
+	// `context_with_system` runs for every provider request; the block is added there
+	// as a named section of the leading system message, same bytes every time.
+	// Upstream: earendil-works/pi#9432. Older engines keep the per-run override.
+	if (supportsContextWithSystem()) {
+		pi.on("context_with_system", async (event) => {
+			const body = memoryPrompt();
+			const head = event.messages[0] as { role?: string; sections?: Record<string, string | null> } | undefined;
+			if (!body || head?.role !== "system") return undefined;
+			const sections = { ...(head.sections ?? {}), memory: `<memory>\n${body}\n</memory>` };
+			return { messages: [{ ...head, sections }, ...event.messages.slice(1)] as typeof event.messages };
+		});
+	} else {
+		pi.on("before_agent_start", async (event) => {
+			const body = memoryPrompt();
+			return body ? { systemPrompt: `${event.systemPrompt}\n\n${body}` } : undefined;
+		});
+	}
 
 	pi.registerTool({
 		name: "memory",
