@@ -21,6 +21,7 @@
  * the frontmatter contract and the consistency check are this package's.
  */
 
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -31,9 +32,22 @@ import { type ExtensionAPI, VERSION } from "@earendil-works/pi-coding-agent";
 const INDEX_FILE = "MEMORY.md";
 
 /** What a session loads, across BOTH layers together — the budget belongs to the
- * prompt, not to each store, so a project layer never doubles what is carried. */
-export const INDEX_MAX_LINES = 200;
+ * prompt, not to each store, so a project layer never doubles what is carried.
+ * It is a budget for the PROMPT only: a store may hold any number of memories.
+ * The ones used most and touched last are shown with their hook, the next ones by
+ * name alone, and the rest are a `search` away. Nothing is ever refused for being
+ * one too many. */
 export const INDEX_MAX_BYTES = 25_000;
+/** Of that, what names-only entries may take. */
+export const NAMES_MAX_BYTES = 5_000;
+/** A hook is a pointer, not the memory. Longer ones are refused on save and cut in
+ * the prompt: detail belongs in the body. */
+export const HOOK_MAX_CHARS = 140;
+/** A session keeps the block it started with (a byte-stable prompt is a cached
+ * prompt) and rebuilds it after a compaction or once it is this old. */
+const SNAPSHOT_MAX_AGE_MS = 6 * 3600_000;
+const READ_LOG = "reads.jsonl";
+const DAY_MS = 86_400_000;
 /** Cap on a single body returned by `read`, so one file cannot flood a turn. */
 const BODY_MAX_BYTES = 24_000;
 
@@ -53,10 +67,28 @@ function agentHome(): string {
 function repoRoot(cwd: string): string | undefined {
 	let dir = path.resolve(cwd);
 	for (;;) {
-		if (fs.existsSync(path.join(dir, ".git"))) return dir;
+		if (fs.existsSync(path.join(dir, ".git"))) return mainCheckout(dir);
 		const parent = path.dirname(dir);
 		if (parent === dir) return undefined;
 		dir = parent;
+	}
+}
+
+/** A linked worktree's `.git` is a file pointing into the main checkout's
+ * `.git/worktrees/<name>`. Follow it, so every worktree of a repository shares the
+ * repository's store instead of starting an empty one that dies with the worktree.
+ * A submodule also has a `.git` file but no `commondir`: it stays its own project. */
+export function mainCheckout(dir: string): string {
+	try {
+		const dotGit = path.join(dir, ".git");
+		if (!fs.statSync(dotGit).isFile()) return dir;
+		const pointer = /^gitdir:\s*(.+)$/m.exec(fs.readFileSync(dotGit, "utf-8"));
+		if (!pointer) return dir;
+		const gitDir = path.resolve(dir, pointer[1].trim());
+		const common = path.resolve(gitDir, fs.readFileSync(path.join(gitDir, "commondir"), "utf-8").trim());
+		return path.basename(common) === ".git" ? path.dirname(common) : dir;
+	} catch {
+		return dir;
 	}
 }
 
@@ -168,32 +200,102 @@ export function removeIndexLine(index: string, name: string): string {
 	return lines.length > 0 ? `${lines.join("\n")}\n` : "";
 }
 
-/** Whether adding this memory would push one layer's index past what a session
- * loads. Replacing an existing entry is not growth, and must stay allowed so a
- * full index can still be revised back under the bound. */
-export function indexWouldOverflow(index: string, name: string, description: string): boolean {
-	if (index.split("\n").some((entry) => entry.startsWith(entryPrefix(name)))) return false;
-	const next = stripNonLoaded(upsertIndexLine(index, name, description));
-	return next.split("\n").length > INDEX_MAX_LINES || Buffer.byteLength(next, "utf-8") > INDEX_MAX_BYTES;
+export interface IndexEntry {
+	name: string;
+	description: string;
 }
 
-/** One index, bounded to what is left of the prompt budget. */
-export function capIndexForPrompt(index: string, maxLines = INDEX_MAX_LINES, maxBytes = INDEX_MAX_BYTES): string {
-	// The file's own "# Memory index" heading is redundant under the layer heading
-	// the prompt already gives it, and it costs a line of the budget.
-	const loaded = stripNonLoaded(index).replace(/^#[^\n]*\n+/, "").trimEnd();
-	if (!loaded) return "";
-	const lines = loaded.split("\n");
-	const kept = lines.slice(0, Math.max(maxLines, 1));
-	let dropped = lines.length - kept.length;
-	let text = kept.join("\n");
-	while (Buffer.byteLength(text, "utf-8") > maxBytes && kept.length > 1) {
-		kept.pop();
-		dropped++;
-		text = kept.join("\n");
+export function parseIndex(index: string): IndexEntry[] {
+	return [...stripNonLoaded(index).matchAll(/^- \[([^\]]+)\]\([^)]+\.md\):[ \t]*(.*)$/gm)].map((m) => ({
+		name: m[1],
+		description: m[2].trim(),
+	}));
+}
+
+export function clipHook(description: string): string {
+	const chars = [...description];
+	return chars.length <= HOOK_MAX_CHARS ? description : `${chars.slice(0, HOOK_MAX_CHARS - 1).join("").trimEnd()}…`;
+}
+
+/** How much a memory has earned a full line. Reads count most and fade with a
+ * 30-day half-life; a memory written or revised recently gets a month of grace so
+ * it is seen before it has had a chance to be read; what the user told the agent
+ * about themselves or corrected is worth more than a reference. */
+export function scoreMemory(
+	meta: { type?: string; modified?: number },
+	readTimes: number[],
+	now: number,
+): number {
+	let reads = 0;
+	for (const t of readTimes) {
+		const age = (now - t) / DAY_MS;
+		if (age >= 0 && age <= 120) reads += 0.5 ** (age / 30);
 	}
-	if (dropped <= 0) return loaded;
-	return `${text}\n(${dropped} more memories not shown; use the memory tool with action "list")`;
+	const age = meta.modified ? (now - meta.modified) / DAY_MS : Number.POSITIVE_INFINITY;
+	const fresh = age < 30 ? 3 * (1 - Math.max(age, 0) / 30) : 0;
+	const pinned = meta.type === "user" || meta.type === "feedback" ? 2 : 0;
+	return 2 * Math.log2(1 + reads) + fresh + pinned;
+}
+
+export interface Tiered {
+	/** Shown with their hook. */
+	hot: IndexEntry[];
+	/** Shown by name only. */
+	names: string[];
+	/** In the store, out of the prompt: `search` and `list` reach them. */
+	hidden: number;
+}
+
+const bytes = (text: string): number => Buffer.byteLength(text, "utf-8");
+const hotLine = (entry: IndexEntry): string => `- ${entry.name}: ${clipHook(entry.description)}`;
+
+/** Fill a layer's two budgets best-first. Each tier is then put in name order, so
+ * the block only changes when membership does. */
+export function tierEntries(
+	entries: IndexEntry[],
+	score: (name: string) => number,
+	hotBytes: number,
+	nameBytes: number,
+): Tiered {
+	const ranked = entries
+		.map((entry) => ({ entry, score: score(entry.name) }))
+		.sort((a, b) => b.score - a.score || a.entry.name.localeCompare(b.entry.name));
+	const hot: IndexEntry[] = [];
+	const names: string[] = [];
+	let hidden = 0;
+	let hotUsed = 0;
+	let namesUsed = 0;
+	for (const { entry } of ranked) {
+		const line = bytes(hotLine(entry)) + 1;
+		const name = bytes(entry.name) + 2;
+		if (hotUsed + line <= hotBytes) {
+			hot.push(entry);
+			hotUsed += line;
+		} else if (namesUsed + name <= nameBytes) {
+			names.push(entry.name);
+			namesUsed += name;
+		} else hidden++;
+	}
+	hot.sort((a, b) => a.name.localeCompare(b.name));
+	names.sort((a, b) => a.localeCompare(b));
+	return { hot, names, hidden };
+}
+
+export function renderTier(tier: Tiered): string {
+	const parts = [tier.hot.map(hotLine).join("\n")];
+	if (tier.names.length) parts.push(`Also saved, by name only (read one, or search): ${tier.names.join(", ")}`);
+	if (tier.hidden) parts.push(`(${tier.hidden} more, least used: the memory tool's "search" finds them)`);
+	return parts.filter(Boolean).join("\n\n");
+}
+
+/** Split one budget between two layers: each takes what it needs, and when both
+ * need more than half, each gets half. */
+export function splitBudget(total: number, needA: number, needB: number): [number, number] {
+	const half = Math.floor(total / 2);
+	if (needA + needB <= total) return [needA, needB];
+	if (needA <= half) return [needA, total - needA];
+	if (needB <= half) return [total - needB, needB];
+	return [half, total - half];
 }
 
 export function slugifyName(name: string): string {
@@ -309,6 +411,176 @@ export function reindexLayer(layer: Layer): { added: string[]; removed: string[]
 	};
 }
 
+/** Several agents share one store, and an index update is read-modify-write: two
+ * saves at once would lose a line. A lock directory serialises them; one left
+ * behind by a crash is taken over after ten seconds. */
+export function withIndexLock<T>(layer: Layer, work: () => T): T {
+	fs.mkdirSync(layer.dir, { recursive: true });
+	const lock = path.join(layer.dir, ".index.lock");
+	const deadline = Date.now() + 3_000;
+	let held = false;
+	for (;;) {
+		try {
+			fs.mkdirSync(lock);
+			held = true;
+			break;
+		} catch {
+			try {
+				if (Date.now() - fs.statSync(lock).mtimeMs > 10_000) fs.rmdirSync(lock);
+			} catch {
+				// Released between the two calls: try again.
+			}
+			// Better an unserialised write than a memory that was never saved.
+			if (Date.now() > deadline) break;
+			Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+		}
+	}
+	try {
+		return work();
+	} finally {
+		if (held) fs.rmSync(lock, { recursive: true, force: true });
+	}
+}
+
+/** History, when the store is a git repository (`git init` in the store root is
+ * the whole opt-in): every save and delete becomes a commit, so anything an agent
+ * overwrote or removed can be brought back. Detached and best-effort: a commit
+ * that loses the race for git's own lock is picked up by the next one. */
+function commitStore(message: string): void {
+	const root = memoryRoot();
+	if (!fs.existsSync(path.join(root, ".git"))) return;
+	try {
+		spawn("sh", ["-c", 'git add -A && git commit -qm "$0"', message], {
+			cwd: root,
+			stdio: "ignore",
+			detached: true,
+		}).unref();
+	} catch {
+		// No git, no history; the memory itself is already on disk.
+	}
+}
+
+/** One line per read. It is what tells a memory that earns its place in the prompt
+ * from one that only takes room there. */
+function logRead(name: string): void {
+	try {
+		fs.appendFileSync(path.join(memoryRoot(), READ_LOG), `${JSON.stringify({ t: Date.now(), name })}\n`);
+	} catch {
+		// A read that cannot be counted is still a read.
+	}
+}
+
+function loadReads(now: number): Map<string, number[]> {
+	const reads = new Map<string, number[]>();
+	let raw: string;
+	try {
+		raw = fs.readFileSync(path.join(memoryRoot(), READ_LOG), "utf-8");
+	} catch {
+		return reads;
+	}
+	for (const line of raw.split("\n")) {
+		if (!line) continue;
+		try {
+			const { t, name } = JSON.parse(line) as { t: number; name: string };
+			if (typeof t !== "number" || typeof name !== "string" || now - t > 120 * DAY_MS) continue;
+			const times = reads.get(name);
+			if (times) times.push(t);
+			else reads.set(name, [t]);
+		} catch {
+			// A torn line from a concurrent append.
+		}
+	}
+	return reads;
+}
+
+function metaOf(layer: Layer, name: string): { type?: string; modified?: number } {
+	const file = path.join(layer.dir, `${name}.md`);
+	try {
+		const fd = fs.openSync(file, "r");
+		const buffer = Buffer.alloc(1024);
+		const length = fs.readSync(fd, buffer, 0, 1024, 0);
+		fs.closeSync(fd);
+		const head = /^---\r?\n([\s\S]*?)\r?\n---/.exec(buffer.toString("utf-8", 0, length))?.[1] ?? "";
+		const type = /^\s*type\s*:\s*(\w+)/m.exec(head)?.[1];
+		const stamp = /^\s*modified\s*:\s*(\S+)/m.exec(head)?.[1] ?? /^\s*created\s*:\s*(\S+)/m.exec(head)?.[1];
+		const modified = stamp ? Date.parse(stamp) : Number.NaN;
+		return { type, modified: Number.isNaN(modified) ? fs.statSync(file).mtimeMs : modified };
+	} catch {
+		return {};
+	}
+}
+
+/** The memory block's two sections, tiered against one shared budget. */
+export function buildSections(layers: { global: Layer; project: Layer }, now: number): string[] {
+	const reads = loadReads(now);
+	const prepared = [layers.global, layers.project].map((layer) => {
+		const entries = parseIndex(readIndexQuietly(layer));
+		const scores = new Map(
+			entries.map((entry) => [entry.name, scoreMemory(metaOf(layer, entry.name), reads.get(entry.name) ?? [], now)]),
+		);
+		return {
+			layer,
+			entries,
+			score: (name: string) => scores.get(name) ?? 0,
+			hotNeed: entries.reduce((sum, entry) => sum + bytes(hotLine(entry)) + 1, 0),
+		};
+	});
+	const hot = splitBudget(INDEX_MAX_BYTES - NAMES_MAX_BYTES, prepared[0].hotNeed, prepared[1].hotNeed);
+	const firstPass = prepared.map((p, i) => tierEntries(p.entries, p.score, hot[i], Number.MAX_SAFE_INTEGER));
+	const nameNeed = firstPass.map((tier) => tier.names.reduce((sum, name) => sum + bytes(name) + 2, 0));
+	const names = splitBudget(NAMES_MAX_BYTES, nameNeed[0], nameNeed[1]);
+	return prepared
+		.map((p, i) => {
+			const body = renderTier(tierEntries(p.entries, p.score, hot[i], names[i]));
+			return body && `### ${p.layer.scope === "global" ? "Everywhere" : p.layer.subject}\n\n${body}`;
+		})
+		.filter(Boolean);
+}
+
+export interface SearchHit {
+	name: string;
+	scope: Scope;
+	description: string;
+	snippet: string;
+	score: number;
+}
+
+/** Plain term matching over names, hooks and bodies. A few hundred small files are
+ * scanned faster than an index of them could be kept honest. */
+export function searchLayer(layer: Layer, query: string): SearchHit[] {
+	const terms = [...new Set(query.toLowerCase().split(/[^\p{L}\p{N}_.-]+/u).filter((term) => term.length > 1))];
+	if (!terms.length) return [];
+	const described = new Map(parseIndex(readIndexQuietly(layer)).map((entry) => [entry.name, entry.description]));
+	const hits: SearchHit[] = [];
+	for (const name of bodyFiles(layer)) {
+		let raw: string;
+		try {
+			raw = fs.readFileSync(path.join(layer.dir, `${name}.md`), "utf-8");
+		} catch {
+			continue;
+		}
+		const description = described.get(name) ?? frontmatterOf(layer, name)?.description ?? "";
+		const body = stripNonLoaded(raw);
+		const lowName = name.toLowerCase();
+		const lowDescription = description.toLowerCase();
+		const lowBody = body.toLowerCase();
+		let score = 0;
+		let matched = 0;
+		for (const term of terms) {
+			const inBody = Math.min(lowBody.split(term).length - 1, 3);
+			const termScore = (lowName.includes(term) ? 5 : 0) + (lowDescription.includes(term) ? 3 : 0) + inBody;
+			if (termScore > 0) matched++;
+			score += termScore;
+		}
+		if (!matched) continue;
+		// A memory matching every term beats one that repeats a single term.
+		score *= matched / terms.length;
+		const line = body.split("\n").find((l) => terms.some((term) => l.toLowerCase().includes(term))) ?? "";
+		hits.push({ name, scope: layer.scope, description, snippet: line.trim().slice(0, 160), score });
+	}
+	return hits;
+}
+
 function capBody(body: string): string {
 	if (Buffer.byteLength(body, "utf-8") <= BODY_MAX_BYTES) return body;
 	return `${body.slice(0, BODY_MAX_BYTES)}\n\n[memory truncated — split it into smaller memories]`;
@@ -323,21 +595,27 @@ export function saveMemory(
 	now: string = new Date().toISOString(),
 ): string {
 	if (!name || !description || !content) return "save requires name, description, and content.";
-	const index = readIndex(layer);
-	if (indexWouldOverflow(index, name, description)) {
-		return `The ${layer.scope} memory index is full (${INDEX_MAX_LINES} entries or ${INDEX_MAX_BYTES} bytes of index — the files themselves are unlimited). Merge or delete entries before saving ${name}.`;
+	const hook = description.replace(/\s+/g, " ").trim();
+	if ([...hook].length > HOOK_MAX_CHARS) {
+		return `The description is the index line and must fit ${HOOK_MAX_CHARS} characters (this one is ${[...hook].length}). Shorten it to a hook that says what the memory is about; dates, numbers and caveats belong in the content. Nothing was saved.`;
 	}
-	fs.mkdirSync(layer.dir, { recursive: true });
-	fs.writeFileSync(path.join(layer.dir, `${name}.md`), composeMemory(name, description, type, content, now));
-	writeIndex(layer, upsertIndexLine(index || projectHeader(layer), name, description));
+	withIndexLock(layer, () => {
+		const index = readIndex(layer);
+		fs.writeFileSync(path.join(layer.dir, `${name}.md`), composeMemory(name, hook, type, content, now));
+		writeIndex(layer, upsertIndexLine(index || projectHeader(layer), name, hook));
+	});
+	commitStore(`save ${layer.scope === "global" ? "global" : path.basename(layer.dir)}/${name}`);
 	return `Saved ${layer.scope} memory ${name}.`;
 }
 
 const MemoryParams = Type.Object({
-	action: StringEnum(["save", "read", "delete", "list", "check", "reindex"] as const, { description: "What to do" }),
+	action: StringEnum(["save", "read", "search", "delete", "list", "check", "reindex"] as const, {
+		description: "What to do",
+	}),
+	query: Type.Optional(Type.String({ description: "Keywords to look for in names, hooks and bodies (search)" })),
 	name: Type.Optional(Type.String({ description: "Short kebab-case memory name (save/read/delete)" })),
 	description: Type.Optional(
-		Type.String({ description: "One-line hook for the always-loaded index (save)" }),
+		Type.String({ description: `One-line hook for the index, at most ${HOOK_MAX_CHARS} characters (save)` }),
 	),
 	content: Type.Optional(Type.String({ description: "The memory itself, in markdown. Frontmatter is added for you." })),
 	type: Type.Optional(
@@ -365,6 +643,10 @@ function supportsContextWithSystem(): boolean {
 export default function markdownMemory(pi: ExtensionAPI) {
 	let layers = layersFor(process.cwd());
 	let inRepository = false;
+	// The block a session carries is built once and kept: another agent's save must
+	// not change this one's system prompt mid-conversation, which would cost every
+	// running session its prompt cache. A compaction is a free moment to refresh.
+	let snapshot: { at: number; body: string | undefined } | undefined;
 
 	const resolveTarget = (scope: Scope | undefined, forWriting: boolean): Layer => {
 		if (scope) return scope === "global" ? layers.global : layers.project;
@@ -383,6 +665,7 @@ export default function markdownMemory(pi: ExtensionAPI) {
 	pi.on("session_start", async (_event, ctx) => {
 		layers = layersFor(ctx.cwd);
 		inRepository = repoRoot(ctx.cwd) !== undefined;
+		snapshot = undefined;
 		if (!memoryEnabled()) return;
 		const counts = [layers.global, layers.project].map((layer) => entryNames(readIndexQuietly(layer)).length);
 		if (counts[0] + counts[1] > 0) {
@@ -398,32 +681,34 @@ export default function markdownMemory(pi: ExtensionAPI) {
 		}
 	});
 
+	pi.on("session_compact", async () => {
+		snapshot = undefined;
+	});
+
 	/** The memory block for the system prompt, or undefined when there is nothing to load. */
 	const memoryPrompt = (): string | undefined => {
 		if (!memoryEnabled()) return undefined;
-		const globalIndex = capIndexForPrompt(readIndexQuietly(layers.global));
-		// The project layer gets what the global one left of the shared budget, so
-		// two indexes never cost more than one did.
-		const usedLines = globalIndex ? globalIndex.split("\n").length : 0;
-		const usedBytes = Buffer.byteLength(globalIndex, "utf-8");
-		const projectIndex = capIndexForPrompt(
-			readIndexQuietly(layers.project),
-			INDEX_MAX_LINES - usedLines,
-			INDEX_MAX_BYTES - usedBytes,
-		);
-		if (!globalIndex && !projectIndex) return undefined;
+		const now = Date.now();
+		if (snapshot && now - snapshot.at < SNAPSHOT_MAX_AGE_MS) return snapshot.body;
+		const body = buildPrompt();
+		snapshot = { at: now, body };
+		return body;
+	};
 
-		const sections = [
-			globalIndex && `### Everywhere\n\n${globalIndex}`,
-			projectIndex && `### ${layers.project.subject}\n\n${projectIndex}`,
-		].filter(Boolean);
+	const buildPrompt = (): string | undefined => {
+		const sections = buildSections(layers, Date.now());
+		if (!sections.length) return undefined;
 
 		return `# Memory
 
 You keep a persistent memory across sessions: one markdown file per memory, with a
-one-line index per layer. Only the index below is loaded every turn — read a memory
-with the memory tool (action "read") when its line looks relevant to what you are
-doing. A one-line hook is a pointer, not a fact to act on.
+one-line index per layer. Only the index below is loaded — read a memory with the
+memory tool (action "read") when its line looks relevant to what you are doing. A
+one-line hook is a pointer, not a fact to act on. The store is larger than this
+block: the memories used most are listed with their hook, others by name only, and
+the rest not at all. So before concluding that something is not known, and before
+saving something new, run action "search" with a few keywords: it looks through
+every name, hook and body. The block is as of the start of this session.
 
 Two layers. **Everywhere** is what stays true wherever you work: the user, this
 machine, standing preferences. The other is scoped to one repository and is only
@@ -445,14 +730,15 @@ rediscover. Give it a \`type\`:
 Scope it honestly: "project" for what is only true of this repository (the default
 while you are in one), "global" for what you would want in any session. The
 \`description\` becomes the index line, so write it as a hook someone scanning would
-follow — that index is what you carry every turn.
+follow, in at most ${HOOK_MAX_CHARS} characters — that index is what you carry every turn, and
+dates, numbers and caveats belong in the body.
 
 Maintain it, do not just append. Before saving, check whether a memory already covers
 the subject and update that one instead of adding a near-duplicate; link related
 memories with [[name]]; delete what turns out to be wrong. Do not save what the
 repository already records — its structure, past fixes, git history, existing docs —
-or what only matters to this conversation. When the index grows unwieldy, merge
-overlapping memories rather than letting them accumulate.`;
+or what only matters to this conversation. The store never fills up, so never drop
+or shorten a memory to make room; merge two only when they say the same thing.`;
 	};
 
 	// Every request, not only typed turns. A `before_agent_start` override lives for
@@ -481,7 +767,7 @@ overlapping memories rather than letting them accumulate.`;
 		name: "memory",
 		label: "Memory",
 		description:
-			"Your persistent memory across sessions, in two layers: global (true wherever you work) and project (true of this repository only). Save durable facts, decisions, corrections and preferences that are not derivable from the code. Actions: save (name + description + content, plus type and scope), read (name), delete (name), list, check (report index/file disagreements), reindex (rebuild an index from the files). Both indexes are already in your prompt; use read for a body.",
+			"Your persistent memory across sessions, in two layers: global (true wherever you work) and project (true of this repository only). Save durable facts, decisions, corrections and preferences that are not derivable from the code. Actions: save (name + description + content, plus type and scope), read (name), search (query: keywords matched against every name, hook and body, including memories your prompt does not list), delete (name), list (every hook, live), check (report index/file disagreements), reindex (rebuild an index from the files). Your prompt lists the most used memories; search before deciding something is unknown.",
 		parameters: MemoryParams,
 		async execute(_id, params) {
 			if (!memoryEnabled()) {
@@ -505,30 +791,50 @@ overlapping memories rather than letting them accumulate.`;
 				const layer = locate(name, params.scope);
 				if (!layer) return text(`No memory named ${name}.`);
 				try {
-					return text(capBody(fs.readFileSync(path.join(layer.dir, `${name}.md`), "utf-8")));
+					const body = fs.readFileSync(path.join(layer.dir, `${name}.md`), "utf-8");
+					logRead(name);
+					return text(capBody(body));
 				} catch {
 					return text(`No memory named ${name}.`);
 				}
+			}
+
+			if (params.action === "search") {
+				const query = (params.query ?? params.name ?? "").trim();
+				if (!query) return text("search requires query.");
+				const targets = params.scope ? [resolveTarget(params.scope, false)] : [layers.project, layers.global];
+				const hits = targets
+					.flatMap((layer) => searchLayer(layer, query))
+					.sort((a, b) => b.score - a.score || a.name.localeCompare(b.name));
+				if (!hits.length) return text(`No memory matches "${query}".`);
+				const shown = hits.slice(0, 10).map((hit) => {
+					const snippet = hit.snippet && !hit.description.includes(hit.snippet) ? `\n  > ${hit.snippet}` : "";
+					return `- ${hit.name} (${hit.scope}): ${hit.description}${snippet}`;
+				});
+				const more = hits.length > 10 ? `\n(${hits.length - 10} weaker matches not shown; narrow the query)` : "";
+				return text(`${shown.join("\n")}${more}\n\nRead one with action "read".`);
 			}
 
 			if (params.action === "delete") {
 				if (!name) return text("delete requires name.");
 				const layer = locate(name, params.scope);
 				if (!layer) return text(`No memory named ${name}.`);
-				// Read the index before removing anything: refusing on a failed read must
-				// leave both the file and the index as they were.
-				let index: string;
 				try {
-					index = readIndex(layer);
+					withIndexLock(layer, () => {
+						// Read the index before removing anything: refusing on a failed read
+						// must leave both the file and the index as they were.
+						const index = readIndex(layer);
+						fs.rmSync(path.join(layer.dir, `${name}.md`), { force: true });
+						const remaining = removeIndexLine(index, name);
+						if (stripNonLoaded(remaining).trim()) writeIndex(layer, remaining);
+						else fs.rmSync(indexPath(layer), { force: true });
+					});
 				} catch (error) {
 					return text(
 						`Memory delete failed: ${error instanceof Error ? error.message : String(error)}. Nothing was deleted.`,
 					);
 				}
-				fs.rmSync(path.join(layer.dir, `${name}.md`), { force: true });
-				const remaining = removeIndexLine(index, name);
-				if (stripNonLoaded(remaining).trim()) writeIndex(layer, remaining);
-				else fs.rmSync(indexPath(layer), { force: true });
+				commitStore(`delete ${layer.scope === "global" ? "global" : path.basename(layer.dir)}/${name}`);
 				return text(`Deleted ${layer.scope} memory ${name}.`);
 			}
 

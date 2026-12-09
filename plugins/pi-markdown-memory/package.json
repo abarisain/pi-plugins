@@ -1,6 +1,6 @@
 {
   "name": "@abarisain/pi-markdown-memory",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "No bullshit memory store for the pi coding agent. Folders & Markdown, global & project stores, that's it",
   "license": "MIT",
   "author": "Arnaud Barisain-Monrose",
